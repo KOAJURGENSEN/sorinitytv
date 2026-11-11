@@ -33,6 +33,9 @@ ExecStart=/home/koa/code/sorinity/.venv/bin/python -m sorinity.recorder \
     --out /home/koa/code/sorinity/raw_recordings \
     --min-free-gb 10
 Restart=always
+# Exit 3 is the disk guard doing its job. Restarting into it would loop every
+# RestartSec forever, so a full disk stays stopped while real crashes restart.
+RestartPreventExitStatus=3
 RestartSec=5
 # Give the recorder time to finalize the segment it is writing.
 KillSignal=SIGTERM
