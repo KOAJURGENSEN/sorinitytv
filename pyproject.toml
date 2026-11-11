@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sorinity"
+version = "0.1.0"
+description = "Commercial squasher for live TV: continuous 32 kHz capture, EfficientAT + GRU inference, audio fingerprinting"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "sounddevice>=0.4",   # needs system libportaudio2
+    "soundfile>=0.12",
+    "soxr>=0.3",
+]
+
+[project.optional-dependencies]
+tv = ["aiowebostv>=1.0"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+sorinity-record = "sorinity.recorder:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+filterwarnings = ["error::DeprecationWarning"]

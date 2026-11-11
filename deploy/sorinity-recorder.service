@@ -1,0 +1,45 @@
+# Continuous recorder as a system service.
+#
+#   sudo cp deploy/sorinity-recorder.service /etc/systemd/system/
+#   sudo systemctl enable --now sorinity-recorder
+#   journalctl -u sorinity-recorder -f
+#
+# The service user must be in the "audio" group, and libportaudio2 must be
+# installed. Set --device to a (hw:...) entry from `--list-devices`: capturing
+# through a sound server lets it resample invisibly.
+#
+# Restart=always means every restart begins a new session_id with a real gap in
+# front of it. That is why sidecars carry contiguous_with_previous — downstream
+# must not join segments across a restart.
+
+[Unit]
+Description=Sorinity continuous 32 kHz audio recorder
+After=sound.target network-online.target
+
+[Service]
+Type=simple
+# User/WorkingDirectory assume this laptop; adjust for the Jetson.
+User=koa
+Group=audio
+SupplementaryGroups=audio
+WorkingDirectory=/home/koa/code/sorinity
+Environment=PYTHONUNBUFFERED=1
+# EnvironmentFile=/home/koa/code/sorinity/.env   # for SORINITY_WEBOS_KEY
+# VERIFY --device against `--list-devices` on the Jetson before enabling: a
+# substring matching several inputs fails loudly rather than guessing, and the
+# onboard card must not be picked over the USB capture device.
+ExecStart=/home/koa/code/sorinity/.venv/bin/python -m sorinity.recorder \
+    --device "USB PnP Audio Device" \
+    --out /home/koa/code/sorinity/raw_recordings \
+    --min-free-gb 10
+Restart=always
+RestartSec=5
+# Give the recorder time to finalize the segment it is writing.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Nice=-5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=2
+
+[Install]
+WantedBy=multi-user.target
