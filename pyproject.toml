@@ -17,6 +17,11 @@ dependencies = [
 [project.optional-dependencies]
 tv = ["aiowebostv>=1.0"]
 dev = ["pytest>=7"]
+# Training only, and only off-device. torch is deliberately absent: its PyPI
+# wheel drags ~2.5 GB of nvidia-* deps, and the TCN is trained on Colab anyway.
+# Nothing on the live path needs either of these -- inference reads a .npz
+# bundle with plain numpy, which is what keeps the Jetson install untouched.
+train = ["scikit-learn>=1.4"]
 
 [project.scripts]
 sorinity-record = "sorinity.recorder:main"
@@ -27,4 +32,11 @@ where = ["src"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
-filterwarnings = ["error::DeprecationWarning"]
+# Keep our own deprecations fatal, but do not let a third-party import that we
+# only touch at train time fail the suite. Heavy imports stay lazy regardless.
+filterwarnings = [
+    "error::DeprecationWarning",
+    "ignore::DeprecationWarning:sklearn.*",
+    "ignore::DeprecationWarning:torch.*",
+    "ignore::DeprecationWarning:joblib.*",
+]

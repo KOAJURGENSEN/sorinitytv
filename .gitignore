@@ -5,3 +5,11 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 .env
+proxies/
+work/
+training_data/
+# large or local-only: audio and archives live on Hugging Face, not in git
+*.zip
+labels/**/*.ogg
+*~
+remote/
