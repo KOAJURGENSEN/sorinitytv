@@ -15,3 +15,5 @@ labels/**/*.ogg
 remote/
 hf/
 .env.tmp
+# LibreOffice lock files
+.~lock.*#
