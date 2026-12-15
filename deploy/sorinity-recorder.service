@@ -18,19 +18,19 @@ After=sound.target network-online.target
 
 [Service]
 Type=simple
-# User/WorkingDirectory assume this laptop; adjust for the Jetson.
-User=koa
+# Paths and user are the production Jetson's (sorin@10.0.0.242); adjust elsewhere.
+User=sorin
 Group=audio
 SupplementaryGroups=audio
-WorkingDirectory=/home/koa/code/sorinity
+WorkingDirectory=/home/sorin/code/sorinity
 Environment=PYTHONUNBUFFERED=1
-# EnvironmentFile=/home/koa/code/sorinity/.env   # for SORINITY_WEBOS_KEY
-# VERIFY --device against `--list-devices` on the Jetson before enabling: a
-# substring matching several inputs fails loudly rather than guessing, and the
-# onboard card must not be picked over the USB capture device.
-ExecStart=/home/koa/code/sorinity/.venv/bin/python -m sorinity.recorder \
-    --device "USB PnP Audio Device" \
-    --out /home/koa/code/sorinity/raw_recordings \
+# The webOS key (--webos-host) is read from the repo's .env by sorinity.webos_key.
+# VERIFY --device against `--list-devices` before enabling: a substring matching
+# several inputs fails loudly rather than guessing, and the onboard card must not
+# be picked over the USB capture device.
+ExecStart=/home/sorin/code/sorinity/.venv/bin/python -m sorinity.recorder \
+    --device "USB PnP" \
+    --out /home/sorin/code/sorinity/raw_recordings \
     --min-free-gb 10
 Restart=always
 # Exit 3 is the disk guard doing its job. Restarting into it would loop every

@@ -1,31 +1,99 @@
 # sorinity
 
-Commercial squasher for live TV: continuous 32 kHz audio capture on a Jetson Orin Nano,
-EfficientAT + GRU inference and audio fingerprinting to spot ads, and a webOS mute.
+Commercial squasher for live TV. An HDMI audio extractor taps the TV feed, a USB capture
+device digitizes it at 32 kHz for a Jetson Orin Nano, and a detector decides every 0.5 s
+whether an ad is playing. During an ad it mutes the TV over webOS.
 
-Phase 1 — the data collection pipeline — is implemented: a continuous recorder that
-writes back-to-back one-hour mono 16-bit WAV segments at 32 kHz into `raw_recordings/`,
-timestamped to the second, each with a JSON sidecar describing its exact place on the
-sample timeline.
+| part | what it does | where |
+| --- | --- | --- |
+| **Recorder** | gapless one-hour 32 kHz WAV segments + JSON sidecars, for training data | `src/sorinity/audio/`, `sorinity.recorder` |
+| **Forest** | handcrafted audio features → random forest | `scripts/features.py`, `scripts/train.py` |
+| **mn10 + GRU** | EfficientAT mn10 embeddings of 2 s windows → GRU over the last 30 s | `notebooks/sorinity_mn10_gru.ipynb` (Colab GPU) |
+| **Ensemble** | logistic regression stacking forest + GRU, bias tuned to a false-mute budget | `scripts/ensemble.py` |
+| **Live detector** | all of the above, streaming, causal decoder + hysteresis, mutes the TV | `src/sorinity/live/`, `sorinity.live` |
 
-See [CLAUDE.md](CLAUDE.md) for the invariants the recorder exists to protect (32 kHz,
-device-clock vs wall-clock separation, gapless segmentation) and the sidecar contract
-downstream training code must honor.
+See [CLAUDE.md](CLAUDE.md) for the invariants the recorder protects (32 kHz, device clock
+vs wall clock, gapless segmentation), the sidecar contract, and how the training stages
+fit together.
 
 ---
 
 ## Install
 
+Laptop (development, training, replaying recordings):
+
 ```bash
 sudo apt install -y libportaudio2 libsndfile1 python3-venv
 python3 -m venv .venv
-.venv/bin/pip install -e '.[dev,tv]'
-.venv/bin/python -m pytest              # 57 passed; needs no audio hardware
+.venv/bin/pip install -e '.[dev,tv,train,gru]'
+.venv/bin/python -m pytest              # needs no audio hardware
 sudo usermod -aG audio $USER            # log out and back in
+```
+
+### Jetson install
+
+The Jetson (JetPack 7.2.1, CUDA 13, Python 3.12) runs the GRU on its GPU. Install
+`onnxruntime-gpu`, which has a JetPack 7 aarch64 build on PyPI, and **not** the `[gru]`
+extra: its CPU-only `onnxruntime` would shadow the GPU build.
+
+```bash
+.venv/bin/pip install -e '.[tv]' onnxruntime-gpu
+.venv/bin/python -c "import onnxruntime as o; print(o.get_available_providers())"
+# must list CUDAExecutionProvider
 ```
 
 `libportaudio2` is a hard requirement of `sounddevice` and is not installable via pip.
 Python 3.10+.
+
+---
+
+## Live detector
+
+```bash
+# Replay a recording first (any 32 kHz file; prints MUTE/unmute as it goes)
+.venv/bin/python -m sorinity.live --bundle work/models/ensemble-b0/bundle-ensemble.npz \
+    --gru work/gru/latest --file some_hour.flac
+
+# Live from the capture device, muting the TV
+.venv/bin/python -m sorinity.live --bundle work/models/ensemble-b0/bundle-ensemble.npz \
+    --gru work/gru/latest --device "USB PnP" --mute 10.0.0.114
+```
+
+- Without `--mute` it only prints its decisions; the TV is not touched.
+- **TV pairing is automatic.** The webOS key lives in the repo's gitignored `.env`
+  (`SORINITY_WEBOS_KEY`) and is read from there. If there is none, the first `--mute`
+  run shows a prompt on the TV: accept it once and the key is saved to `.env`.
+  `scripts/webos_mute_probe.py 10.0.0.114` checks the connection (and pairs the same way).
+- The recorder and the detector both open the capture device: run one at a time.
+- Ctrl-C or SIGTERM unmutes the TV before exiting.
+- As a service: `deploy/sorinity-live.service` (it stops the recorder when started).
+
+The bundle comes from `scripts/ensemble.py` and the GRU export from the Hugging Face
+dataset's `gru/latest/`. Both must be from the same GRU run, or the detector refuses.
+
+## Training
+
+Three stages, each a Colab notebook, talking through the private Hugging Face dataset:
+
+1. `notebooks/sorinity_forest_colab.ipynb`: the forest + its out-of-fold predictions.
+   Inputs packed locally with `scripts/pack_forest_inputs.py --push`.
+2. `notebooks/sorinity_mn10_gru.ipynb`: embeddings, GRU, out-of-fold predictions, ONNX export.
+3. `notebooks/sorinity_ensemble.ipynb` (or `scripts/ensemble.py` locally): stacks the two.
+
+Choosing the operating point needs no retraining, only the ~3 min ensemble step:
+
+```bash
+# --budget:        false-mute seconds per content hour you accept
+# --ad-min-s:      shortest ad break the decoder believes in
+# --content-min-s: shortest programme stretch between breaks
+scripts/ensemble.py FOREST_RUN --gru-oof gru_oof.npz \
+    --budget 200 --ad-min-s 61.5 --content-min-s 20
+```
+
+The bias is chosen as the highest-recall setting within `--budget`; the printed tradeoff
+curve shows the alternatives. Labels: Audacity label tracks in `training_data/labels/`
+(canonical), ingested with `scripts/ingest_labels.py` into `labels/labels.jsonl`.
+`training_data/` itself is gitignored and lives on the Hugging Face dataset.
 
 ## Pick a device
 
@@ -59,8 +127,8 @@ recorder downmixes to mono and resamples 48000 → 32000 with soxr.
 # Record indefinitely in the foreground
 .venv/bin/python -m sorinity.recorder --device "USB PnP" --out raw_recordings
 
-# With channel/app labels in the sidecars
-SORINITY_WEBOS_KEY=<key> .venv/bin/python -m sorinity.recorder \
+# With channel/app labels in the sidecars (key read from .env; nothing while the TV is on HDMI)
+.venv/bin/python -m sorinity.recorder \
     --device "USB PnP" --out raw_recordings --webos-host 10.0.0.114
 
 # No hardware at all (generated audio)
@@ -78,7 +146,8 @@ Useful flags: `--min-free-gb` (default 10), `--no-align-to-hour`, `--blocksize` 
 
 ## Running as a service
 
-One-time install (edit `User=`, `WorkingDirectory=`, and `--device` for the host first):
+The unit is written for the production Jetson (`User=sorin`, `/home/sorin/code/sorinity`).
+On another host, edit `User=`, `WorkingDirectory=` and `--device` first. One-time install:
 
 ```bash
 sudo cp deploy/sorinity-recorder.service /etc/systemd/system/

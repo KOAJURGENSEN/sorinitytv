@@ -10,9 +10,9 @@ which runs continuous inference — an EfficientAT head generating features, a G
 classifying time-series audio windows, plus audio fingerprinting to match known ads. A
 detection mutes the TV over webOS.
 
-**Only the data collection pipeline exists today.** The model and fingerprinting stages
-are not written yet; `src/sorinity/` currently holds the recorder that produces their
-training data.
+What exists and runs in production on the Jetson: the recorder (training data), the
+forest + mn10/GRU ensemble detector (`sorinity.live`) and the webOS mute. Audio
+fingerprinting is not written yet (`fuse.decide(gate=...)` is its hook).
 
 ## Commands
 
@@ -40,8 +40,29 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev,tv]'
 # Fix a .wav.part left by a power cut (the recorder also does this at startup)
 scripts/repair_wav.py --all raw_recordings/
 
-# Verify the far end of the pipeline
-SORINITY_WEBOS_KEY=<key> scripts/webos_mute_probe.py 10.0.0.114
+# Train the forest detector from training_data/ (recording/*.flac + labels/<genre>/)
+# FLACs are decoded on the fly; the genre folder is the group --holdout names
+# Each job peaks ~2.2 GB: on this 14 GB laptop keep --jobs <= 3 (10 OOM-killed the desktop)
+scripts/features.py training_data work/features --jobs 3
+scripts/ingest_labels.py training_data labels/labels.jsonl
+scripts/train.py --holdout sports                 # -> work/models/bundle-rf.npz
+scripts/pack_forest_inputs.py --push              # refresh the Colab notebook's inputs
+
+# Run the forest detector live (every 0.5 s). Replay a file first; --mute is opt-in
+.venv/bin/python -m sorinity.live --file training_data/recording/<hour>.flac
+.venv/bin/python -m sorinity.live --device "USB PnP"
+.venv/bin/python -m sorinity.live --device "USB PnP" --mute 10.0.0.114   # key from .env
+
+# Forest + mn10 GRU stacked (3rd stage; notebooks/sorinity_ensemble.ipynb on Colab)
+scripts/train.py --holdout none --out work/models          # also writes oof-rf.npz
+scripts/ensemble.py work/models --gru-oof hf/gru/latest/gru_oof.npz
+# Operating point without retraining: --budget (false-mute s/content-h), and the
+# decoder's duration floors --ad-min-s / --content-min-s (production: 61.5 / 20, budget 200)
+.venv/bin/python -m sorinity.live --bundle work/models/ensemble/bundle-ensemble.npz \
+    --gru hf/gru/latest --device "USB PnP"                  # needs '.[gru]' (Jetson: onnxruntime-gpu)
+
+# Verify the far end of the pipeline (pairs on first run; key saved to .env)
+scripts/webos_mute_probe.py 10.0.0.114
 ```
 
 ## The three invariants
@@ -163,12 +184,65 @@ src/sorinity/
   audio/resample.py  soxr streaming wrapper, bypass at native 32 kHz
   audio/segmenter.py rotation, wall-clock naming, sidecars, disk guard
   metadata/channel.py optional webOS channel/app watcher (never in the audio path)
-deploy/sorinity-recorder.service
+  features/ models/ dataset/ evaluate/   training: features, forest, fusion/decoder, labels, metrics
+  live/              bundle loader + LiveForestDetector + `python -m sorinity.live` (+ TvMute)
+  ensemble.py        stack forest + GRU out-of-fold predictions (scripts/ensemble.py)
+  webos_key.py       the webOS pairing key: read from env or .env, saved there on first pairing
+deploy/sorinity-recorder.service   recorder unit (written for the Jetson)
+deploy/sorinity-live.service       live detector unit; Conflicts= the recorder (one capture device)
+notebooks/         forest / mn10+GRU / ensemble Colab stages, talking via the HF dataset
+training_data/     gitignored (on HF): recording/*.flac, labels/<genre>/ (canonical),
+                   labels_txt/ (old Audacity workspace, parked)
 ```
 
-Future model work (EfficientAT features, GRU, fingerprinting) belongs in new
-`src/sorinity/` subpackages consuming `raw_recordings/` through the contract above — not
-inside `audio/`, which is deliberately about getting bytes to disk correctly.
+## Live detector: offline and live must be the same computation
+
+`scripts/train.py` writes `bundle-rf.npz` through `live.bundle.save_bundle`: forest,
+**codebook**, stacker, frozen bias, duration prior, hysteresis and the extractor settings
+read off the training features. `DetectorBundle.load` refuses anything older or
+inconsistent rather than run it. `tests/test_live.py` proves the live detector, fed in odd
+chunk sizes, reproduces the offline forest probability and mute decision step for step.
+
+- **The decoder is causal.** `fuse.decode` (Viterbi with traceback) reads the future and
+  is reference only. `train.py` tunes the bias and reports every latency with
+  `fuse.decode_causal` / `OnlineDecoder` — what actually runs live. Don't switch back.
+- **Streaming flux needs the previous frame** (`short_time(prev_mag=...)`); without it every
+  step starts with flux 0 and live features drift from training.
+- **Known mismatch:** offline features restart their trailing windows (20 s, 300 s
+  baseline) at every hour file and their flux at every 600-step block; live never does.
+  It touches the first ≤5 min of each training hour. Fixing it means carrying history
+  across segments in `extract_run`, then re-extracting.
+- The recorder and the live detector both open the capture device; run one at a time.
+
+### Stacking the mn10 GRU (the ensemble stage)
+- Three stages, each its own Colab notebook, talking only through the HF dataset:
+  forest (`train.py` → `forest/latest/<run>/bundle-rf.npz` + `oof-rf.npz`), GRU
+  (`gru/latest/`), then ensemble (`ensemble.py` → `ensemble/latest/<run>/bundle-ensemble.npz`).
+  `train.py` knows nothing about the GRU; `ensemble.py` fits only the stacker + bias and
+  copies the forest bundle (`live.bundle.rebundle`), refusing an `oof-rf.npz` whose
+  `forest_sha256` is not that bundle's. Tuning and reporting are shared
+  (`evaluate/operating_point.py`) so the two stages' numbers compare line for line.
+- `oof-rf.npz` holds raw forest probabilities: role `oof` (fold models, training genres) is
+  what the stacker is fitted on; role `held` (final forest, held-out genre) is only scored.
+- The stacker's GRU input is `gru_oof.npz` from notebook §10: one GRU per genre, trained on the
+  others (`LOGO_STEPS = TOTAL_STEPS`), the same leave-one-genre-out folds as the forest. Never
+  feed it the deployed GRU's own predictions: in-sample scores make the GRU look certain.
+- Grids match by index: GRU step `i` = 2 s ending at `(i+1)·0.5 s`. `models/gru_oof.py`
+  allows ±1 step (rounding on a short last segment) and refuses more.
+- **Run id contract.** The notebook names the trained GRU (`RUN_ID`, from its weights); the
+  out-of-fold file, `gru_manifest.json` and the bundle's `gru_run_id` must all agree, and
+  `sorinity.live` refuses otherwise. Retrain the GRU → re-run the ensemble (the forest
+  need not be retrained).
+- `live/gru.py` is a numpy port of the notebook's `MelFrontEnd` + the two ONNX files
+  (dynamic time axis: a 2 s window is 200 mel frames; early steps have under 60 embeddings).
+  `tests/test_gru_branch.py::test_live_gru_reproduces_the_notebook` checks it against the
+  notebook's own scores once `hf/gru/latest` is downloaded.
+- With `--holdout <genre>` the GRU's out-of-fold models for the other genres did see that
+  genre, so the held-out score is slightly optimistic; `--holdout none` has no such leak.
+
+Future model work (fingerprinting, new branches) belongs in `src/sorinity/` subpackages
+consuming recordings through the contract above — not inside `audio/`, which is
+deliberately about getting bytes to disk correctly.
 
 ## Working on this repo
 
@@ -185,5 +259,12 @@ inside `audio/`, which is deliberately about getting bytes to disk correctly.
 - Retention: the Jetson has ~417 GB free ≈ 75 days of WAV. The recorder refuses to open a
   new segment below `--min-free-gb` (default 10) and stops cleanly rather than filling the
   disk. It never deletes recordings.
-- The webOS pairing key belongs in `SORINITY_WEBOS_KEY` (a gitignored `.env`), not in
-  source.
+- The webOS pairing key lives in the gitignored `.env` as `SORINITY_WEBOS_KEY`, never in
+  source. Everything reads it through `sorinity.webos_key.read_key()` (shell env first,
+  then `.env`), and a first pairing saves it with `save_key()` (mode 600) — nobody
+  exports or pastes it. `aiowebostv` 1.0 binds `WebOsClient` to the running loop in
+  `__init__`, so build it on the loop's thread (see `TvMute`).
+- **The production Jetson**: `sorin@10.0.0.242`, repo at `~/code/sorinity`, JetPack 7.2.1
+  (CUDA 13, Python 3.12). GRU runs on the GPU via PyPI `onnxruntime-gpu`; never install the
+  `[gru]` extra there (CPU `onnxruntime` shadows it). The TV (`10.0.0.114`) is normally on
+  HDMI 2, so webOS reports no channel and channel queries time out; mute still works.

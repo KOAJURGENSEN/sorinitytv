@@ -13,3 +13,5 @@ training_data/
 labels/**/*.ogg
 *~
 remote/
+hf/
+.env.tmp
