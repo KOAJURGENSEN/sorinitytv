@@ -18,10 +18,14 @@ dependencies = [
 tv = ["aiowebostv>=1.0"]
 dev = ["pytest>=7"]
 # Training only, and only off-device. torch is deliberately absent: its PyPI
-# wheel drags ~2.5 GB of nvidia-* deps, and the TCN is trained on Colab anyway.
-# Nothing on the live path needs either of these -- inference reads a .npz
-# bundle with plain numpy, which is what keeps the Jetson install untouched.
+# wheel drags ~2.5 GB of nvidia-* deps, and the GRU is trained on Colab anyway.
+# The forest's live path needs neither -- it reads a .npz bundle with plain
+# numpy, which is what keeps the Jetson install small.
 train = ["scikit-learn>=1.4"]
+# The mn10 + GRU branch, live (sorinity.live --gru), on a CPU. On the Jetson do
+# NOT use this extra: install `onnxruntime-gpu` (PyPI has a JetPack 7 aarch64
+# build) for the CUDA provider; plain onnxruntime beside it would shadow it.
+gru = ["onnxruntime>=1.16"]
 
 [project.scripts]
 sorinity-record = "sorinity.recorder:main"

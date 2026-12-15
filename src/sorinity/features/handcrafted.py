@@ -54,12 +54,21 @@ PER_FRAME_NAMES = (
 
 
 def short_time(
-    block: np.ndarray, mag: np.ndarray, spec: FrameSpec
+    block: np.ndarray,
+    mag: np.ndarray,
+    spec: FrameSpec,
+    *,
+    prev_mag: np.ndarray | None = None,
 ) -> tuple[np.ndarray, tuple[str, ...]]:
     """``(n_frames, 7)`` per-frame descriptors, float32.
 
     ``block`` is the int16 audio the magnitudes came from -- ZCR and the crest
     factor need the waveform, everything else is spectral.
+
+    ``prev_mag`` is the magnitude frame immediately before ``mag[0]``. Flux is
+    a frame-to-frame difference, so without it the first frame reads as "no
+    change" (flux 0). The streaming extractor calls this once per 0.5 s step
+    and must pass it, or every step starts with a fake flux of 0.
     """
     n = mag.shape[0]
     if n == 0:
@@ -88,7 +97,8 @@ def short_time(
 
     # Flux: rectified L2 of the frame-to-frame change. Rectifying matters --
     # an onset and an offset are not the same event for a boundary detector.
-    diff = np.diff(mag, axis=0, prepend=mag[:1])
+    before = mag[:1] if prev_mag is None else np.asarray(prev_mag, dtype=mag.dtype).reshape(1, -1)
+    diff = np.diff(mag, axis=0, prepend=before)
     out[:, 4] = np.sqrt((np.maximum(diff, 0.0) ** 2).sum(axis=1))
 
     out[:, 5] = _f0(fr, spec)

@@ -21,7 +21,7 @@ Four stages, each doing one job:
    averaging it into a 0.7 probability would throw away both properties.
 
 The stacker deliberately supports a *missing* branch: ``branches`` is a tuple
-and the fitter takes a mapping, so if the TCN never materializes the stacker
+and the fitter takes a mapping, so without the GRU (no ``--gru``) the stacker
 refits over the forest alone and nothing downstream changes.
 """
 
@@ -245,6 +245,92 @@ def decode(
     return (path >= n_content).astype(np.int8)
 
 
+class OnlineDecoder:
+    """:func:`decode`'s chain, run causally: one decision per step, no traceback.
+
+    Viterbi proper decides step ``t`` only after seeing the whole sequence,
+    then traces back -- its answer for 14:05 depends on audio from 14:20, so it
+    cannot run live. This keeps the same states, transitions and duration prior
+    (nothing new is learned) and reports the state that the best path *so far*
+    ends in. It reacts later than the offline traceback, because it can never
+    go back and relabel the start of a break; that is the honest live cost, and
+    ``train.py`` tunes and scores with this decoder so the report shows it.
+    """
+
+    def __init__(self, prior: DurationPrior | None = None) -> None:
+        self.prior = prior or DurationPrior()
+        self.n_content, n_ad = self.prior.chain_lengths()
+        self.total = self.n_content + n_ad
+        self._last_content = self.n_content - 1
+        self._last_ad = self.total - 1
+        pr = self.prior
+        self._stay_content = np.log(max(1.0 - pr.step_s / pr.content_mean_s, _EPS))
+        self._leave_content = np.log(max(pr.step_s / pr.content_mean_s, _EPS))
+        self._stay_ad = np.log(max(1.0 - pr.step_s / pr.ad_mean_s, _EPS))
+        self._leave_ad = np.log(max(pr.step_s / pr.ad_mean_s, _EPS))
+        self.reset()
+
+    def reset(self) -> None:
+        """Forget the past, e.g. after a capture discontinuity."""
+        self._delta: np.ndarray | None = None
+
+    def step(self, p_ad: float, usable: bool = True) -> int:
+        """1 if the best path so far ends in an ad state."""
+        if usable:
+            p = min(max(float(p_ad), _EPS), 1.0 - _EPS)
+            e_ad, e_content = np.log(p), np.log1p(-p)
+        else:
+            e_ad = e_content = np.log(0.5)   # a masked step is neutral evidence
+
+        nc, lc, la, total = self.n_content, self._last_content, self._last_ad, self.total
+        delta = self._delta
+        if delta is None:
+            # Start at the end of either chain: no minimum duration at t = 0.
+            new = np.full(total, -np.inf)
+            new[lc] = e_content + np.log(0.5)
+            new[la] = e_ad + np.log(0.5)
+        else:
+            new = np.empty(total)
+            new[0] = e_content + delta[la] + self._leave_ad
+            new[1:nc] = e_content + delta[: nc - 1]
+            new[lc] = e_content + max(delta[nc - 2], delta[lc] + self._stay_content)
+            new[nc] = e_ad + delta[lc] + self._leave_content
+            new[nc + 1 :] = e_ad + delta[nc : total - 1]
+            new[la] = e_ad + max(delta[total - 2], delta[la] + self._stay_ad)
+        # Only differences matter; renormalize so days of streaming cannot
+        # drift the log-scores toward -inf.
+        new -= new.max()
+        self._delta = new
+        return int(np.argmax(new) >= nc)
+
+
+def decode_causal(
+    p_ad: np.ndarray,
+    prior: DurationPrior | None = None,
+    *,
+    mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """:class:`OnlineDecoder` over a whole array: what the live system decides."""
+    p = np.asarray(p_ad, dtype=np.float64)
+    out = np.zeros(p.shape[0], dtype=np.int8)
+    decoder = OnlineDecoder(prior)
+    usable = np.ones(p.shape[0], dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
+    for t in range(p.shape[0]):
+        out[t] = decoder.step(p[t], bool(usable[t]))
+    return out
+
+
+def apply_bias(p: np.ndarray, bias: float) -> np.ndarray:
+    """Shift the operating point in log-odds space.
+
+    Thresholding the probability *before* the decoder is not monotone in the
+    decoded output -- the HMM reasons about the probabilities themselves, so
+    clipping them changes the evidence rather than the operating point. A logit
+    shift moves the decision boundary while leaving the evidence intact.
+    """
+    return sigmoid(logit(p) - bias)
+
+
 @dataclass(frozen=True)
 class Hysteresis:
     """Separate on/off thresholds, a confirmation window, and dwell times.
@@ -283,35 +369,44 @@ def decide(
     available within a couple of seconds, long before the classifier has
     enough context to be confident.
     """
-    hyst = hyst or Hysteresis()
     p = np.asarray(p, dtype=np.float64)
-    n = p.shape[0]
-    out = np.zeros(n, dtype=np.int8)
-    if n == 0:
-        return out
+    out = np.zeros(p.shape[0], dtype=np.int8)
+    state = OnlineHysteresis(hyst)
+    for i in range(p.shape[0]):
+        out[i] = state.step(p[i], gate=gate is not None and bool(gate[i]))
+    return out
 
-    muted = False
-    dwell = 0          # steps since the last switch
-    above = 0          # consecutive steps at or above `on`
-    below = 0          # consecutive steps below `off`
 
-    for i in range(n):
-        above = above + 1 if p[i] >= hyst.on else 0
-        below = below + 1 if p[i] < hyst.off else 0
+class OnlineHysteresis:
+    """:func:`decide`, one step at a time -- the same code path offline and live."""
 
-        if gate is not None and bool(gate[i]):
+    def __init__(self, hyst: Hysteresis | None = None) -> None:
+        self.hyst = hyst or Hysteresis()
+        self.reset()
+
+    def reset(self) -> None:
+        self.muted = False
+        self._dwell = 0    # steps since the last switch
+        self._above = 0    # consecutive steps at or above `on`
+        self._below = 0    # consecutive steps below `off`
+
+    def step(self, p: float, *, gate: bool = False) -> int:
+        hyst = self.hyst
+        self._above = self._above + 1 if p >= hyst.on else 0
+        self._below = self._below + 1 if p < hyst.off else 0
+
+        if gate:
             # A fingerprint hit bypasses both the confirmation and the dwell:
             # it is near-certain and arrives before the classifier is ready.
-            muted, dwell = True, 0
-        elif muted:
-            if below >= hyst.confirm_off_steps and dwell >= hyst.min_on_steps:
-                muted, dwell = False, 0
+            self.muted, self._dwell = True, 0
+        elif self.muted:
+            if self._below >= hyst.confirm_off_steps and self._dwell >= hyst.min_on_steps:
+                self.muted, self._dwell = False, 0
             else:
-                dwell += 1
+                self._dwell += 1
         else:
-            if above >= hyst.confirm_on_steps and dwell >= hyst.min_off_steps:
-                muted, dwell = True, 0
+            if self._above >= hyst.confirm_on_steps and self._dwell >= hyst.min_off_steps:
+                self.muted, self._dwell = True, 0
             else:
-                dwell += 1
-        out[i] = 1 if muted else 0
-    return out
+                self._dwell += 1
+        return 1 if self.muted else 0

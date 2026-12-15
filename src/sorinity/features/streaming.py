@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from . import mfcc as mfcc_mod
 from .handcrafted import (
     DEFAULT_BASELINE_S,
     DEFAULT_WINDOWS_S,
@@ -39,6 +40,9 @@ class StreamingFeatures:
     step: int
     logmel: np.ndarray      # (n_mels,)
     hand: np.ndarray        # (D,)
+    #: MFCCs of this step's frames that fall on the subsampling grid
+    #: (global frame index % mfcc_subsample == 0), as ``extract`` stores them.
+    mfcc_sub: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
 
 
 class StreamingExtractor:
@@ -56,8 +60,13 @@ class StreamingExtractor:
         n_mels: int = 64,
         windows_s: tuple[float, ...] = DEFAULT_WINDOWS_S,
         baseline_s: float = DEFAULT_BASELINE_S,
+        n_mfcc: int = mfcc_mod.DEFAULT_N_MFCC,
+        mfcc_subsample: int = mfcc_mod.DEFAULT_SUBSAMPLE,
     ) -> None:
         self.spec = spec or FrameSpec()
+        self.n_mfcc = n_mfcc
+        self.mfcc_subsample = mfcc_subsample
+        self._dct = mfcc_mod.dct_matrix(n_mels, n_mfcc)
         self.windows_s = windows_s
         self.baseline_s = baseline_s
         self._window = window(self.spec)
@@ -70,6 +79,9 @@ class StreamingExtractor:
         self._pending = np.zeros(self.spec.overlap, dtype=np.int16)
         self._history = np.zeros((0, len(PER_FRAME_NAMES)), dtype=np.float32)
         self._emitted = 0
+        # The previous step's last magnitude frame: flux at a step's first
+        # frame is measured against it, exactly as one long offline pass does.
+        self._prev_mag: np.ndarray | None = None
         self._max_history = int(
             np.ceil(max(max(windows_s), baseline_s) * self.spec.frame_rate)
         ) + self.spec.frames_per_step
@@ -95,12 +107,19 @@ class StreamingExtractor:
         while self._pending.shape[0] >= needed:
             block = self._pending[:needed]
             mag = magnitude(block, self.spec, self._window)
-            per_frame, _ = short_time(block, mag, self.spec)
+            per_frame, _ = short_time(block, mag, self.spec, prev_mag=self._prev_mag)
+            self._prev_mag = mag[self.spec.frames_per_step - 1].copy()
 
             logmel_frames = np.log(
                 mag.astype(np.float32) ** 2 @ self._filters.T + 1e-10
             )
             logmel = logmel_frames[: self.spec.frames_per_step].mean(axis=0)
+            first = self._emitted * self.spec.frames_per_step   # global frame index
+            offset = (-first) % self.mfcc_subsample
+            mfcc_sub = (
+                logmel_frames[offset : self.spec.frames_per_step : self.mfcc_subsample]
+                @ self._dct.T
+            ).astype(np.float32)
 
             self._history = np.concatenate(
                 [self._history, per_frame[: self.spec.frames_per_step]], axis=0
@@ -116,7 +135,9 @@ class StreamingExtractor:
                 baseline_s=self.baseline_s,
             )
             out.append(
-                StreamingFeatures(step=self._emitted, logmel=logmel, hand=hand[-1])
+                StreamingFeatures(
+                    step=self._emitted, logmel=logmel, hand=hand[-1], mfcc_sub=mfcc_sub
+                )
             )
             self._emitted += 1
             # Advance by one step, keeping `overlap` samples of left context.

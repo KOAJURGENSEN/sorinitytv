@@ -56,7 +56,7 @@ def test_stacker_prefers_the_better_branch():
 
 
 def test_stacker_works_with_a_single_branch():
-    """The missing-branch contract: if the TCN never lands, nothing else changes."""
+    """The missing-branch contract: without the GRU, nothing else changes."""
     rng = np.random.default_rng(1)
     y = (rng.random(3000) < 0.3).astype(int)
     p = np.clip(0.3 + 0.4 * y + rng.normal(0, 0.2, y.size), 0.01, 0.99)

@@ -1,8 +1,25 @@
 #!/usr/bin/env python3
-"""Train the detector and score it on a fully held-out channel.
+"""Train the detector and score it on a fully held-out group.
 
-    scripts/train.py --holdout "Discovery Channel"
-    scripts/train.py work/features labels/labels.jsonl --holdout "Discovery Channel"
+    scripts/features.py training_data work/features --jobs 12   # FLACs -> features
+    scripts/ingest_labels.py training_data labels/labels.jsonl  # labels/<genre>/ -> JSONL
+    scripts/train.py --holdout sports
+    scripts/train.py work/features labels/labels.jsonl --holdout news
+    scripts/train.py --holdout none --out work/models-deploy   # the model for the TV
+
+Next to the bundle it writes ``oof-rf.npz``: the forest's out-of-fold
+probabilities (and, with a holdout, its held-out ones) for
+``scripts/ensemble.py``, which stacks them with the mn10 GRU.
+
+``--holdout none`` is for deployment: nothing is held out, so the forest learns
+from every genre. The operating point is still tuned out-of-fold (grouped by
+genre), so it is as honest as in a held-out run -- but there is no held-out
+score; quote the held-out runs for that.
+
+The group is the genre folder a segment's labels live in under
+``training_data/labels/`` (or the broadcast channel, for labels ingested
+straight from a recorder directory with the program log). "Channel" below
+means that group.
 
 What this script is careful about, in order of how badly each would inflate the
 result:
@@ -21,7 +38,6 @@ result:
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -31,21 +47,30 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from sorinity.dataset.labels import read_labels, targets  # noqa: E402
-from sorinity.evaluate.metrics import (  # noqa: E402
-    event_metrics,
-    frame_metrics,
-    product_metrics,
+from sorinity.ensemble import ForestOof, OofSegment, file_sha256  # noqa: E402
+from sorinity.evaluate.operating_point import (  # noqa: E402
+    FALSE_MUTE_BUDGET_S_PER_HOUR,
+    apply_decoder,
+    choose_operating_point,
+    report,
 )
 from sorinity.evaluate.splits import group_kfold  # noqa: E402
 from sorinity.features import mfcc as mfcc_mod  # noqa: E402
 from sorinity.features.extract import SegmentFeatures  # noqa: E402
-from sorinity.models.forest import export_forest, fit_forest, importances, rf_matrix  # noqa: E402
-from sorinity.models.fuse import DurationPrior, Hysteresis, decide, decode, fit_stacker  # noqa: E402
-
-#: Product budget the threshold is tuned to: how much real programme audio we
-#: are willing to mute per hour. Muting the show is the unforgivable error.
-FALSE_MUTE_BUDGET_S_PER_HOUR = 10.0
-
+from sorinity.live.bundle import save_bundle  # noqa: E402
+from sorinity.models.forest import (  # noqa: E402
+    export_forest,
+    fit_forest,
+    importances,
+    rf_matrix,
+)
+from sorinity.models.fuse import (  # noqa: E402
+    DurationPrior,
+    Hysteresis,
+    apply_bias,
+    decide,
+    fit_stacker,
+)
 
 @dataclass
 class Example:
@@ -70,9 +95,17 @@ def load_examples(feature_dir: Path, label_path: Path) -> list[Example]:
         if label_file is None:
             print(f"  - {features.segment}: no labels, skipped")
             continue
-        if not features.channel:
+        # The label store is the authority on grouping: ingest wrote it from
+        # the same source the features were grouped by, but features can be
+        # stale (extracted before a relabel or a genre move).
+        group = label_file.channel or features.channel
+        if not group:
             print(f"  - {features.segment}: no channel, skipped (grouped split needs one)")
             continue
+        if features.channel and features.channel != group:
+            print(f"  ! {features.segment}: features say {features.channel!r}, labels say "
+                  f"{group!r}; using the labels (re-run features.py to refresh)")
+        features.channel = group
         y, labeled = targets(label_file, n_steps=features.n_steps, step_s=features.step_s)
         mask = labeled & features.usable
         out.append(Example(features, y, mask, features.channel))
@@ -125,7 +158,7 @@ def _label_spans(y: np.ndarray) -> list[tuple[int, int]]:
 
 def forest_branch(
     train: list[Example], test: list[Example], *, codebook_size: int, seed: int
-) -> tuple[np.ndarray, object, list[str]]:
+) -> tuple[np.ndarray, object, list[str], np.ndarray | None]:
     """Fit the codebook and forest on ``train`` only; predict ``test``.
 
     The codebook is fitted *here*, inside the fold, on training segments alone.
@@ -145,7 +178,10 @@ def forest_branch(
     for example in test:
         x, _ = rf_matrix(example.features, codebook)
         predictions.append(model.predict_proba(x)[:, 1])
-    return np.concatenate(predictions) if predictions else np.zeros(0), model, names
+    predicted = np.concatenate(predictions) if predictions else np.zeros(0)
+    # The codebook goes back to the caller: the bundle must carry it, or the
+    # live detector cannot compute the BoAW columns the forest was trained on.
+    return predicted, model, names, codebook
 
 
 def _matrix(examples: list[Example], codebook) -> tuple[np.ndarray, list[str]]:
@@ -156,114 +192,13 @@ def _matrix(examples: list[Example], codebook) -> tuple[np.ndarray, list[str]]:
     return np.concatenate(blocks, axis=0), names
 
 
-def apply_bias(p: np.ndarray, bias: float) -> np.ndarray:
-    """Shift the operating point in log-odds space.
-
-    Thresholding the probability *before* the decoder is not monotone in the
-    decoded output -- the HMM reasons about the probabilities themselves, so
-    clipping them changes the evidence rather than the operating point. A logit
-    shift moves the decision boundary while leaving the evidence intact.
-    """
-    from sorinity.models.fuse import logit, sigmoid
-
-    return sigmoid(logit(p) - bias)
-
-
-def sweep_operating_points(
-    y: np.ndarray,
-    p: np.ndarray,
-    mask: np.ndarray,
-    *,
-    step_s: float,
-    prior: DurationPrior,
-    hysteresis: Hysteresis,
-) -> list[tuple[float, float, float]]:
-    """``[(bias, false_mute_s_per_h, ad_recall)]`` across the whole range."""
-    curve = []
-    for bias in np.arange(-2.0, 4.01, 0.25):
-        decoded = decide(apply_decoder(apply_bias(p, float(bias)), mask, prior), hysteresis)
-        cost = product_metrics(
-            y, decoded, step_s=step_s, mask=mask
-        ).false_mute_s_per_content_hour
-        scoreable = mask & (y == 1)
-        recall = float(decoded[scoreable].mean()) if scoreable.any() else 0.0
-        curve.append((float(bias), float(cost), recall))
-    return curve
-
-
-def choose_operating_point(
-    y: np.ndarray,
-    p: np.ndarray,
-    mask: np.ndarray,
-    *,
-    step_s: float,
-    prior: DurationPrior,
-    hysteresis: Hysteresis,
-    budget_s: float = FALSE_MUTE_BUDGET_S_PER_HOUR,
-) -> tuple[float, float, float, list[tuple[float, float, float]]]:
-    """Maximize ad recall **subject to** the false-mute budget.
-
-    Not "the first bias that meets the budget": cost is not monotone in bias.
-    The minimum-duration decoder commits to mutes of at least ``ad_min_s``, so
-    false-mute time is quantized into 15-second lumps and collapses abruptly --
-    a naive walk stops at a degenerate point that satisfies the budget by never
-    muting at all, which scores a perfect cost and a useless product.
-
-    If nothing meets the budget, the cheapest point is returned, and the caller
-    reports that the budget was unreachable rather than pretending otherwise.
-    """
-    curve = sweep_operating_points(
-        y, p, mask, step_s=step_s, prior=prior, hysteresis=hysteresis
-    )
-    affordable = [row for row in curve if np.isfinite(row[1]) and row[1] <= budget_s]
-    if affordable:
-        bias, cost, recall = max(affordable, key=lambda row: row[2])
-    else:
-        bias, cost, recall = min(
-            (row for row in curve if np.isfinite(row[1])),
-            key=lambda row: row[1],
-            default=(0.0, float("inf"), 0.0),
-        )
-    return bias, cost, recall, curve
-
-
-def apply_decoder(p: np.ndarray, mask: np.ndarray, prior: DurationPrior) -> np.ndarray:
-    return decode(p, prior, mask=mask)
-
-
-def report(title: str, y, p, decoded, mask, *, step_s: float, threshold: float) -> dict:
-    """Print the three-altitude table and return it for the bundle."""
-    fm = frame_metrics(y, p, mask=mask, threshold=threshold)
-    e2 = event_metrics(y, decoded, step_s=step_s, mask=mask, tolerance_s=2.0)
-    e5 = event_metrics(y, decoded, step_s=step_s, mask=mask, tolerance_s=5.0)
-    pm = product_metrics(y, decoded, step_s=step_s, mask=mask)
-
-    print(f"\n  {title}")
-    print(f"    frame   n={fm.n}  ad prior={fm.prior:.3f}")
-    print(f"            P={fm.precision:.3f} R={fm.recall:.3f} F1={fm.f1:.3f}  "
-          f"PR-AUC={fm.pr_auc:.3f} ROC-AUC={fm.roc_auc:.3f}  Brier={fm.brier:.4f}")
-    print(f"    event   tau=2s  P={e2.precision:.2f} R={e2.recall:.2f} F1={e2.f1:.2f}   "
-          f"tau=5s  F1={e5.f1:.2f}")
-    print(f"            onset {e2.onset_median_error_s:+.1f}s  offset {e2.offset_median_error_s:+.1f}s  "
-          f"pods detected {e5.pod_detection_rate:.2f}  mutes/pod {e5.mutes_per_pod:.1f}")
-    print(f"    product false mute {pm.false_mute_s_per_content_hour:.1f} s/content-h "
-          f"({pm.false_mute_events_per_content_hour:.1f} events/h, longest {pm.longest_false_mute_s:.0f}s)")
-    print(f"            unmuted ad {pm.unmuted_ad_s_per_pod_mean:.1f}s/pod "
-          f"(lead {pm.leading_unmuted_s_mean:.1f} trail {pm.trailing_unmuted_s_mean:.1f} "
-          f"interior {pm.interior_unmuted_s_mean:.1f})")
-    print(f"            mute latency median {pm.mute_latency_median_s:.1f}s p90 {pm.mute_latency_p90_s:.1f}s  "
-          f"| pods {pm.n_pods_detected}/{pm.n_pods}")
-    return {"frame": fm.__dict__, "event_2s": e2.__dict__, "event_5s": e5.__dict__,
-            "product": pm.__dict__}
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("features", nargs="?", default="work/features", type=Path)
     parser.add_argument("labels", nargs="?", default="labels/labels.jsonl", type=Path)
-    parser.add_argument("--holdout", required=True, help="channel to hold out entirely")
+    parser.add_argument("--holdout", required=True, help="genre (or channel) to hold out entirely; \"none\" trains the deploy model on all")
     parser.add_argument("--codebook", type=int, default=mfcc_mod.DEFAULT_CODEBOOK_SIZE,
                         help="bag-of-words size; 0 disables the BoAW block")
     parser.add_argument("--seed", type=int, default=0)
@@ -291,9 +226,10 @@ def main() -> int:
         print("nothing usable")
         return 1
 
-    held = [e for e in examples if e.channel == args.holdout]
-    train_pool = [e for e in examples if e.channel != args.holdout]
-    if not held:
+    deploy = args.holdout.lower() == "none"
+    held = [] if deploy else [e for e in examples if e.channel == args.holdout]
+    train_pool = examples if deploy else [e for e in examples if e.channel != args.holdout]
+    if not held and not deploy:
         print(f"! holdout {args.holdout!r} has no labelled data; "
               f"have {sorted({e.channel for e in examples})}")
         return 2
@@ -320,7 +256,7 @@ def main() -> int:
     for split in splits:
         tr = [train_pool[i] for i in split.train]
         te = [train_pool[i] for i in split.test]
-        predicted, _, _ = forest_branch(tr, te, codebook_size=args.codebook, seed=args.seed)
+        predicted, _, _, _ = forest_branch(tr, te, codebook_size=args.codebook, seed=args.seed)
         at = 0
         for i in split.test:
             oof[offsets[i] : offsets[i + 1]] = predicted[at : at + train_pool[i].n]
@@ -356,44 +292,65 @@ def main() -> int:
                        mask_oof, step_s=step_s, threshold=0.5)
 
     # --- refit on every training channel, score the holdout once ------------
-    predicted, model, names = forest_branch(
+    predicted, model, names, codebook = forest_branch(
         train_pool, held, codebook_size=args.codebook, seed=args.seed
     )
-    y_held = np.concatenate([e.y for e in held])
-    mask_held = np.concatenate([e.mask for e in held])
-    p_held = stacker.predict_proba({"rf": predicted})
-    decoded_held = decide(apply_decoder(apply_bias(p_held, bias), mask_held, prior), hysteresis)
-    held_table = report(f"HELD-OUT CHANNEL ({args.holdout})", y_held, p_held, decoded_held,
-                        mask_held, step_s=step_s, threshold=0.5)
+    held_table = None
+    if held:
+        y_held = np.concatenate([e.y for e in held])
+        mask_held = np.concatenate([e.mask for e in held])
+        p_held = stacker.predict_proba({"rf": predicted})
+        decoded_held = decide(apply_decoder(apply_bias(p_held, bias), mask_held, prior), hysteresis)
+        held_table = report(f"HELD-OUT CHANNEL ({args.holdout})", y_held, p_held, decoded_held,
+                            mask_held, step_s=step_s, threshold=0.5)
+    else:
+        print("\n  deploy model: trained on every genre, no held-out score")
 
     print("\n  top features")
     for name, weight in importances(model, names, top=12):
         print(f"    {weight:6.3f}  {name}")
 
-    gap = oof_table["frame"]["pr_auc"] - held_table["frame"]["pr_auc"]
-    print(f"\n  generalization gap (PR-AUC, OOF - holdout): {gap:+.3f}")
+    if held_table is not None:
+        gap = oof_table["frame"]["pr_auc"] - held_table["frame"]["pr_auc"]
+        print(f"\n  generalization gap (PR-AUC, OOF - holdout): {gap:+.3f}")
 
     # --- bundle -------------------------------------------------------------
     args.out.mkdir(parents=True, exist_ok=True)
     bundle_path = args.out / "bundle-rf.npz"
-    forest = export_forest(model, names)
-    np.savez_compressed(
+    save_bundle(
         bundle_path,
-        **forest.to_npz(),
-        meta=json.dumps(
-            {
-                "feature_names": names,
-                "stacker": stacker.to_dict(),
-                "bias": bias,
-                "step_s": step_s,
-                "holdout": args.holdout,
-                "prior": prior.__dict__,
-                "hysteresis": hysteresis.__dict__,
-                "codebook_size": args.codebook,
-            }
-        ),
+        forest=export_forest(model, names),
+        codebook=codebook,
+        stacker=stacker,
+        bias=bias,
+        prior=prior,
+        hysteresis=hysteresis,
+        sample=train_pool[0].features,
+        holdout=None if deploy else args.holdout,
     )
     print(f"\nwrote {bundle_path} ({bundle_path.stat().st_size / 1024**2:.1f} MiB)")
+
+    # --- the forest's predictions, for scripts/ensemble.py ------------------
+    # Raw forest probabilities (before the stacker): out-of-fold for every
+    # training genre, and the final forest's for the held-out one.
+    segments = [OofSegment(e.features.segment, e.channel, "oof", oof[offsets[i]:offsets[i + 1]], e.y, e.mask)
+                for i, e in enumerate(train_pool)]
+    at = 0
+    for e in held:
+        segments.append(OofSegment(e.features.segment, e.channel, "held", predicted[at:at + e.n], e.y, e.mask))
+        at += e.n
+    oof_path = args.out / "oof-rf.npz"
+    ForestOof(segments, {
+        "holdout": None if deploy else args.holdout,
+        "step_s": step_s,
+        "prior": prior.__dict__,
+        "hysteresis": hysteresis.__dict__,
+        "budget_s": args.budget,
+        "forest_sha256": file_sha256(bundle_path),
+        "forest_alone": {"bias": bias, "false_mute_s_per_h": oof_cost, "ad_recall": oof_recall,
+                         "pr_auc": oof_table["frame"]["pr_auc"]},
+    }).save(oof_path)
+    print(f"wrote {oof_path} ({len(segments)} segment(s)) -> scripts/ensemble.py stacks it with the GRU")
     return 0
 
 

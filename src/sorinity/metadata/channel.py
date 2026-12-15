@@ -19,16 +19,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import threading
 from datetime import datetime, timezone
 from typing import Any
 
 from ..config import DEFAULT_CHANNEL_POLL_SECONDS
+from ..webos_key import read_key
 
 log = logging.getLogger(__name__)
-
-CLIENT_KEY_ENV = "SORINITY_WEBOS_KEY"
 
 
 class ChannelWatcher:
@@ -43,7 +41,7 @@ class ChannelWatcher:
         max_backoff: float = 120.0,
     ) -> None:
         self.host = host
-        self.client_key = client_key or os.environ.get(CLIENT_KEY_ENV)
+        self.client_key = client_key or read_key()
         self.poll_seconds = poll_seconds
         self.max_backoff = max_backoff
 

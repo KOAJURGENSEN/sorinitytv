@@ -7,6 +7,8 @@ Three contract rules drive the whole module, all from CLAUDE.md:
   keying on ``*.wav`` is atomic. Globbing ``*.json`` is not: the sidecar has no
   ``.part`` form, it exists from the moment a segment opens, so the live
   segment's card is always present while its audio is still ``.wav.part``.
+  ``*.flac`` is accepted the same way: ``training_data/recording/`` holds the
+  same segments losslessly compressed, decoded on the fly as they are read.
 
 * **Never join across a ``session_id`` boundary or a false
   ``contiguous_with_previous``.** ``Restart=always`` means a restart is a real
@@ -36,6 +38,10 @@ import soundfile as sf
 DEFAULT_GUARD_S = 1.0
 DEFAULT_UNKNOWN_GUARD_S = 15.0
 
+#: Audio a segment may be stored as. FLAC is lossless, so it decodes to exactly
+#: the int16 samples the recorder wrote; soundfile decodes it as it streams.
+AUDIO_SUFFIXES = (".wav", ".flac")
+
 #: ``channel_events`` carry *observation* time from polling the TV, so a change
 #: is only localized to within one poll interval.
 CHANNEL_SLOP_S = 30.0
@@ -60,7 +66,8 @@ class Dropout:
 
 @dataclass
 class Segment:
-    wav: Path
+    #: The segment's audio: the recorder's ``.wav``, or a ``.flac`` of it.
+    audio: Path
     sidecar: Path
     card: dict
     #: From ``sf.info``, which is authoritative: a repaired segment's sidecar
@@ -78,6 +85,15 @@ class Segment:
     channel: str | None = None
 
     @property
+    def wav(self) -> Path:
+        """Deprecated name for :attr:`audio`, from before FLAC was accepted."""
+        return self.audio
+
+    @property
+    def stem(self) -> str:
+        return self.audio.stem
+
+    @property
     def duration_s(self) -> float:
         return self.frames / self.sample_rate
 
@@ -92,7 +108,7 @@ class Segment:
     def read(self) -> np.ndarray:
         """The whole segment as 1-D int16. 230 MB for an hour -- prefer
         ``features.stft.iter_blocks`` for anything streaming."""
-        data, _ = sf.read(self.wav, dtype="int16", always_2d=False)
+        data, _ = sf.read(self.audio, dtype="int16", always_2d=False)
         return data
 
     def n_steps(self, step_frames: int) -> int:
@@ -158,41 +174,57 @@ def _parse_dropouts(card: dict, frames: int) -> list[Dropout]:
 def load_segments(directory: Path, *, require_complete: bool = True) -> list[Segment]:
     """Finished segments paired with their sidecars, in wall-clock order.
 
-    Keyed on ``*.wav`` so the in-progress ``.wav.part`` is skipped and every
-    returned segment is guaranteed to have its card.
+    Keyed on the audio (``*.wav`` or ``*.flac``) so the in-progress
+    ``.wav.part`` is skipped and every returned segment is guaranteed to have
+    its card.
+
+    A card still marked incomplete is accepted when its ``frames`` equals the
+    audio's real length: the sidecar then describes exactly the samples on
+    disk, which is what ``complete`` exists to vouch for. (A recorder stopped
+    mid-hour finalizes a short segment this way.) If they disagree, the
+    segment needs ``scripts/repair_wav.py`` first and is skipped.
     """
     directory = Path(directory)
     segments: list[Segment] = []
-    for wav in sorted(directory.glob("*.wav")):
-        if wav.name.endswith(".wav.part"):  # defensive; glob already excludes it
-            continue
-        sidecar = wav.with_suffix(".json")
+    found = sorted(p for suffix in AUDIO_SUFFIXES for p in directory.glob(f"*{suffix}"))
+    stems = [p.stem for p in found]
+    for path in found:
+        if stems.count(path.stem) > 1:
+            raise ValueError(
+                f"{path.stem} is in {directory} as both .wav and .flac; keep one"
+            )
+        sidecar = path.with_suffix(".json")
         if not sidecar.exists():
-            print(f"  ! {wav.name} has no sidecar; skipping")
+            print(f"  ! {path.name} has no sidecar; skipping")
             continue
         try:
             card = json.loads(sidecar.read_text())
         except json.JSONDecodeError:
-            print(f"  ! unreadable sidecar: {sidecar.name}; skipping {wav.name}")
+            print(f"  ! unreadable sidecar: {sidecar.name}; skipping {path.name}")
             continue
 
-        frames = int(sf.info(wav).frames)
+        frames = int(sf.info(path).frames)
         if frames <= 0:
             continue
-        if require_complete and not card.get("complete", False) and not card.get("repaired", False):
-            print(f"  ! {wav.name} is incomplete and unrepaired; skipping")
+        vouched = (
+            card.get("complete", False)
+            or card.get("repaired", False)
+            or int(card.get("frames", -1)) == frames
+        )
+        if require_complete and not vouched:
+            print(f"  ! {path.name} is incomplete and unrepaired; skipping")
             continue
 
         start_raw = card.get("start_local")
         if not start_raw:
-            print(f"  ! {wav.name} has no start_local; skipping")
+            print(f"  ! {path.name} has no start_local; skipping")
             continue
 
         dropouts = _parse_dropouts(card, frames)
         fabricated = sum(d.frames for d in dropouts)
         segments.append(
             Segment(
-                wav=wav,
+                audio=path,
                 sidecar=sidecar,
                 card=card,
                 frames=frames,

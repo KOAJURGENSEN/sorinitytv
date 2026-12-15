@@ -26,7 +26,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Iterator, Mapping, Sequence
 
 import numpy as np
 import soundfile as sf
@@ -168,7 +168,7 @@ def extract_segment(
     mfcc_parts: list[np.ndarray] = []
     names: tuple[str, ...] = ()
 
-    for block in iter_blocks(seg.wav, spec, block_steps=cfg.block_steps, carry=carry):
+    for block in iter_blocks(seg.audio, spec, block_steps=cfg.block_steps, carry=carry):
         mag = magnitude(block, spec, win)
         whole = (mag.shape[0] // spec.frames_per_step) * spec.frames_per_step
         if whole == 0:
@@ -189,7 +189,7 @@ def extract_segment(
             np.zeros((0, 7), dtype=np.float32), spec=spec, n_steps=0, windows_s=cfg.windows_s
         )
         return SegmentFeatures(
-            segment=seg.wav.stem,
+            segment=seg.stem,
             step_s=spec.step_s,
             feature_version=FEATURE_VERSION,
             logmel=np.zeros((0, cfg.n_mels), dtype=np.float32),
@@ -215,7 +215,7 @@ def extract_segment(
         usable = np.concatenate([usable, np.ones(n_steps - usable.shape[0], dtype=bool)])
 
     return SegmentFeatures(
-        segment=seg.wav.stem,
+        segment=seg.stem,
         step_s=spec.step_s,
         feature_version=FEATURE_VERSION,
         logmel=logmel,
@@ -238,7 +238,7 @@ def extract_run(
     carry: np.ndarray | None = None
     for seg in segments:
         yield extract_segment(seg, cfg, carry=carry)
-        carry = segment_tail(seg.wav, cfg.spec)
+        carry = segment_tail(seg.audio, cfg.spec)
 
 
 def _extract_one_run(job: tuple[list[Segment], ExtractConfig, Path, bool]) -> list[Path]:
@@ -262,6 +262,7 @@ def extract_directory(
     cfg: ExtractConfig | None = None,
     *,
     history: Path | None = None,
+    groups: Mapping[str, str] | None = None,
     jobs: int = 1,
     skip_existing: bool = False,
 ) -> list[Path]:
@@ -270,6 +271,10 @@ def extract_directory(
     Parallelism is per *run*, not per segment, because a segment's framing
     depends on its predecessor's tail. Within a run extraction stays sequential;
     across runs it is embarrassingly parallel.
+
+    ``groups`` (``{stem: group}``, e.g. genre from ``training_data/labels/``)
+    sets each segment's grouping key directly and wins over ``history``.
+    Segments it does not name keep whatever ``history`` gave them.
     """
     from ..dataset.index import load_segments, resolve_channels, runs as split_runs
 
@@ -280,11 +285,14 @@ def extract_directory(
     segments = load_segments(directory)
     if history is not None:
         segments = resolve_channels(segments, history=history)
+    if groups is not None:
+        for seg in segments:
+            seg.channel = groups.get(seg.stem, seg.channel)
 
     jobs_list = []
     for run in split_runs(segments):
         if skip_existing and all(
-            (out_dir / f"{s.wav.stem}.npz").exists() for s in run.segments
+            (out_dir / f"{s.stem}.npz").exists() for s in run.segments
         ):
             continue
         jobs_list.append((run.segments, cfg, out_dir, skip_existing))

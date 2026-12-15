@@ -59,6 +59,9 @@ class LabelFile:
     intervals: list[Interval] = field(default_factory=list)
     #: Ranges the human actually reviewed. Empty means "the whole file".
     swept: list[tuple[float, float]] = field(default_factory=list)
+    #: Line numbers of point labels skipped by ``read_audacity(ignore_points=True)``.
+    #: Not persisted: it describes the source file, not the labels.
+    ignored_points: list[int] = field(default_factory=list)
 
     @property
     def ad_seconds(self) -> float:
@@ -88,11 +91,16 @@ class LabelFile:
         )
 
 
-def read_audacity(path: Path) -> LabelFile:
+def read_audacity(path: Path, *, ignore_points: bool = False) -> LabelFile:
     """Parse one exported Audacity label track.
 
     Rejects point labels loudly: an extent we would have to invent is exactly
     the kind of quiet corruption this whole module exists to prevent.
+
+    ``ignore_points=True`` drops them instead, for a corpus whose convention is
+    that a point is a stray click and never a break (``training_data/``, as the
+    mn10+GRU notebook reads it). Nothing is invented either way; the dropped
+    line numbers are kept on ``LabelFile.ignored_points`` so callers can say so.
     """
     path = Path(path)
     intervals: list[Interval] = []
@@ -133,7 +141,7 @@ def read_audacity(path: Path) -> LabelFile:
                 f"{path.name}:{lineno}: unknown label {text!r}; expected {AD!r} or {SWEPT!r}"
             )
 
-    if points:
+    if points and not ignore_points:
         raise LabelError(
             f"{path.name}: {len(points)} point label(s) at line(s) "
             f"{', '.join(map(str, points[:5]))} -- select the break and press Ctrl+B "
@@ -148,7 +156,12 @@ def read_audacity(path: Path) -> LabelFile:
                 f"{b.start_s:.2f}-{b.end_s:.2f}); one region per break"
             )
 
-    return LabelFile(segment=path.stem, intervals=intervals, swept=sorted(swept))
+    return LabelFile(
+        segment=path.stem,
+        intervals=intervals,
+        swept=sorted(swept),
+        ignored_points=points,
+    )
 
 
 def read_labels(path: Path) -> dict[str, LabelFile]:
