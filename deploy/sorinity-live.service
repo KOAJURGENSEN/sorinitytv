@@ -1,0 +1,48 @@
+# Live commercial detector: mutes the TV during ad breaks.
+#
+#   sudo cp deploy/sorinity-live.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl start sorinity-live          # stops the recorder (Conflicts=)
+#   journalctl -u sorinity-live -f
+#   sudo systemctl start sorinity-recorder      # back to recording; stops this
+#
+# The detector and the recorder both open the capture device, so only one can
+# run: starting either stops the other. Enable this one (`systemctl enable`) only
+# once the recorder is no longer wanted at boot.
+#
+# The webOS pairing key comes from the repo's .env (sorinity.webos_key). If there
+# is none, the first start shows a pairing prompt on the TV; accept it once and
+# the key is saved there for every later start.
+#
+# The bundle and the GRU export must be from the same GRU run (the detector
+# refuses otherwise): bundle-ensemble.npz from scripts/ensemble.py, the export
+# from the HF dataset's gru/latest/. On the Jetson the GRU runs on the GPU via
+# onnxruntime-gpu (README: "Jetson install").
+
+[Unit]
+Description=Sorinity live commercial detector (mutes the TV)
+After=sound.target network-online.target
+Wants=network-online.target
+Conflicts=sorinity-recorder.service
+
+[Service]
+Type=simple
+User=sorin
+Group=audio
+SupplementaryGroups=audio
+WorkingDirectory=/home/sorin/code/sorinity
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/sorin/code/sorinity/.venv/bin/python -m sorinity.live \
+    --bundle work/models/ensemble-b0/bundle-ensemble.npz \
+    --gru work/gru/latest \
+    --device "USB PnP" \
+    --mute 10.0.0.114
+Restart=always
+RestartSec=5
+# On SIGTERM the detector unmutes the TV before exiting; give it time to.
+KillSignal=SIGTERM
+TimeoutStopSec=20
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target
